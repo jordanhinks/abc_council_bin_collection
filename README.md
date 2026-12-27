@@ -51,7 +51,7 @@ If you wish to be notified a day before as a reminder then please use the code f
 
 ### Entities
 
--   x3 sensor entities for the types of bins - the state will be the next collection date, then subsequent dates are placed in state attributes called **all_dates**
+-   Each bin sensor shows the earliest collection on or after today in Home Assistant's local time. At local midnight it checks the cached dates again. If none remain, the state is unknown. The **all_dates** attribute keeps the full list in its original order.
     -   sensor.domestic_collections
     -   sensor.recycling_collections
     -   sensor.garden_food_collections
