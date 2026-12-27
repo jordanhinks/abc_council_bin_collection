@@ -6,6 +6,7 @@ for a specific bin type. The data is provided by a DataUpdateCoordinator.
 """
 
 import logging
+from datetime import datetime
 
 from .const import DOMAIN, DEFAULT_SENSOR_NAMES, DEVICE_NAME, DEVICE_MANUFACTURER, DEVICE_MODEL
 from .coordinator import BinCollectionDataUpdateCoordinator
@@ -13,7 +14,8 @@ from typing import Any, Dict, List, Optional
 from homeassistant.components.sensor import SensorEntity, SensorDeviceClass
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.util import slugify
+from homeassistant.helpers import event
+from homeassistant.util import dt as dt_util, slugify
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -49,7 +51,7 @@ class BinCollectionSensor(SensorEntity):
     Represents a sensor entity that reports the next collection date 
     for a specific bin type (e.g., 'Recycling').
 
-    The sensor state uses the `TIMESTAMP` device class, reporting the next 
+    The sensor state uses the `DATE` device class, reporting the next
     scheduled collection date.
     """
 
@@ -82,9 +84,7 @@ class BinCollectionSensor(SensorEntity):
         """
         Registers the entity for updates when it is added to Home Assistant.
 
-        Registers a listener that calls `async_write_ha_state` whenever the 
-        coordinator successfully updates its data, ensuring the sensor reflects 
-        the latest collection date.
+        Update the state on coordinator refreshes and at local midnight.
 
         Returns
         -------
@@ -92,15 +92,21 @@ class BinCollectionSensor(SensorEntity):
         """
 
         self.async_on_remove(self.coordinator.async_add_listener(self.async_write_ha_state))
+        self.async_on_remove(
+            event.async_track_time_change(
+                self.hass, self._async_midnight, hour=0, minute=0, second=0
+            )
+        )
+
+    async def _async_midnight(self, _now: datetime) -> None:
+        """Re-evaluate the cached dates when the local day changes."""
+        self.async_write_ha_state()
 
     @property
     def state(self) -> Optional[str]:
         """
-        Returns the primary state of the sensor.
-
-        The state is the **next scheduled collection date** (the first item)
-        found for this sensor's bin type in the coordinator's data. If no 
-        date is available, it returns None.
+        Return the earliest collection on or after today in Home Assistant's
+        local time, or None when there are no remaining dates.
         """
 
         if not self.coordinator.data:
@@ -108,9 +114,12 @@ class BinCollectionSensor(SensorEntity):
                 "Sensor %s could not retrieve data – coordinator data is missing or not updated.", self._sensor_name)
             return None
         dates: List[str] = self.coordinator.data.get(self._sensor_name, [])
-        if not dates or dates[0] == "No collection scheduled":
-            return None
-        return dates[0]
+        # The coordinator formats dates as YYYY-MM-DD, in source order.
+        today = dt_util.now().date().isoformat()
+        return min(
+            (day for day in dates if day != "No collection scheduled" and day >= today),
+            default=None,
+        )
 
     @property
     def extra_state_attributes(self) -> Dict[str, Any]:
