@@ -39,29 +39,49 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     _LOGGER.debug("Setting up integration with address: %s, update_interval: %s, options: %s", address, update_interval, entry.options)
 
-    try:
-        # Initialize coordinator
-        coordinator = BinCollectionDataUpdateCoordinator(
-            hass=hass,
-            address=address,
-            update_interval=update_interval,
-            create_calendar_events=entry.options.get("create_calendar_events", False),
-            calendar_entity=entry.options.get("calendar_entity", "").strip(),
-            event_summaries=event_summaries,
-            config_entry=entry,
-        )
-        await coordinator.load_stored_events()
-        coordinator.data = await coordinator._async_update_data()
-    except Exception as err:
-        _LOGGER.exception("Error setting up coordinator: %s", err)
-        return False
+    # Initialize coordinator
+    coordinator = BinCollectionDataUpdateCoordinator(
+        hass=hass,
+        address=address,
+        update_interval=update_interval,
+        create_calendar_events=entry.options.get("create_calendar_events", False),
+        calendar_entity=entry.options.get("calendar_entity", "").strip(),
+        event_summaries=event_summaries,
+        config_entry=entry,
+    )
+    await coordinator.load_stored_events()
+    await coordinator.async_config_entry_first_refresh()
 
     hass.data[DOMAIN][entry.entry_id] = coordinator
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    entry.async_on_unload(entry.add_update_listener(async_reload_entry))
+    
     _LOGGER.info("ABC Council Bin Collection integration setup successfully: %s", entry.entry_id)
     
     return True
+
+async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Update listener, called when the config entry options are changed."""
+    
+    coordinator = hass.data[DOMAIN].get(entry.entry_id)
+    if not coordinator:
+        return
+
+    address, update_interval, event_summaries = _extract_options(entry)
+    
+    # Update coordinator attributes dynamically
+    coordinator.address = address
+    coordinator.url = f"https://www.armaghbanbridgecraigavon.gov.uk/resident/binday-result/?address={address}"
+    coordinator.update_interval = update_interval
+    coordinator.create_calendar_events = entry.options.get("create_calendar_events", False)
+    coordinator.calendar_entity = entry.options.get("calendar_entity", "").strip()
+    coordinator.event_summaries = event_summaries
+
+    _LOGGER.info("Options updated dynamically for %s without full reload.", entry.entry_id)
+    
+    # Force the coordinator to run an immediate update so the new options (like calendar creation) take effect right away
+    await coordinator.async_request_refresh()
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry"""
@@ -85,7 +105,7 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         _LOGGER.debug("Storage found for integration %s, clearing data...", entry.entry_id)
         try:
             await coordinator.storage.clear_data()
-        except Exception as err:
+        except OSError as err:
             _LOGGER.exception("Error clearing storage for integration %s: %s", entry.entry_id, err)
     else:
         _LOGGER.info("Storage instance not found for entry %s, possibly removed too early or none exist, this is ok.", entry.entry_id)

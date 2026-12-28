@@ -9,15 +9,19 @@ from __future__ import annotations
 import logging
 import asyncio
 import re
+import aiohttp
 
-from .const import EVENT_CREATION_DELAY, EVENT_CREATION_TIMEOUT
+from dateutil.parser import parse, ParserError
+from .const import DOMAIN, EVENT_CREATION_DELAY, EVENT_CREATION_TIMEOUT
 from .storage import BinCollectionStorage
 from datetime import datetime, timedelta
 from html.parser import HTMLParser
 from typing import Any, Dict, List
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.helpers.issue_registry import async_create_issue, async_delete_issue, IssueSeverity
+from homeassistant.exceptions import HomeAssistantError, ServiceNotFound
 
 from homeassistant.config_entries import ConfigEntry
 
@@ -84,9 +88,8 @@ class _BinDateParser(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         if tag == "h4" and self._entry is not None:
-            match = re.search(r"(\d{2}/\d{2}/\d{4})\s*$", "".join(self._entry))
-            if match:
-                self._dates.append(match.group(1))
+            if self._calendar:
+                self._dates.append("".join(self._entry))
             self._entry = None
         elif tag == "div" and self._column_depth:
             self._column_depth -= 1
@@ -144,6 +147,9 @@ class BinCollectionDataUpdateCoordinator(DataUpdateCoordinator):
         self.calendar_entity = calendar_entity
         self.event_summaries = event_summaries
 
+        self._base_update_interval = update_interval
+        self._consecutive_parse_failures = 0
+
         # Initialize persistent storage
         self.storage: BinCollectionStorage = BinCollectionStorage(hass)
 
@@ -183,12 +189,69 @@ class BinCollectionDataUpdateCoordinator(DataUpdateCoordinator):
                     response.raise_for_status()
                     html = await response.text()
                 break
-            except Exception as err:
+            except (aiohttp.ClientError, asyncio.TimeoutError) as err:
                 _LOGGER.error("Error fetching data (attempt %d): %s", attempt + 1, err)
                 if attempt == 2:
-                    return {}
+                    raise UpdateFailed(f"Error communicating with API: {err}") from err
 
         data = await self.hass.async_add_executor_job(self._parse_html, html)
+
+        # Check if the parsed data actually contains any scheduled dates
+        has_dates = any(
+            any(date_str != "No collection scheduled" for date_str in dates)
+            for dates in data.values()
+        )
+
+        if not has_dates:
+            self._consecutive_parse_failures = getattr(self, "_consecutive_parse_failures", 0) + 1
+            if self._consecutive_parse_failures >= 3:
+                async_create_issue(
+                    self.hass,
+                    DOMAIN,
+                    f"parse_failure_{self.address}",
+                    is_fixable=False,
+                    severity=IssueSeverity.ERROR,
+                    translation_key="parse_failure",
+                    translation_placeholders={
+                        "github_url": "https://github.com/jordanhinks/abc_council_bin_collection/issues"
+                    },
+                )
+        else:
+            if getattr(self, "_consecutive_parse_failures", 0) > 0:
+                self._consecutive_parse_failures = 0
+                async_delete_issue(self.hass, DOMAIN, f"parse_failure_{self.address}")
+
+            # Smart Interval Calculation
+            today = datetime.now().date()
+            future_dates = []
+            for dates in data.values():
+                for date_str in dates:
+                    if date_str != "No collection scheduled":
+                        try:
+                            d = datetime.strptime(date_str, "%Y-%m-%d").date()
+                            if d >= today:
+                                future_dates.append(d)
+                        except ValueError:
+                            pass
+            
+            if future_dates:
+                next_collection = min(future_dates)
+                # Poll the day after the next collection to get the new dates
+                days_until_poll = (next_collection - today).days + 1
+                
+                # Minimum interval of 12 hours to prevent tight loops, capped at the user's base interval
+                smart_interval = max(timedelta(hours=12), timedelta(days=days_until_poll))
+                base_interval = getattr(self, "_base_update_interval", self.update_interval)
+                new_interval = min(smart_interval, base_interval)
+                
+                if self.update_interval != new_interval:
+                    _LOGGER.debug("Smart update interval adjusting to %s (next collection: %s)", new_interval, next_collection)
+                    self.update_interval = new_interval
+            else:
+                base_interval = getattr(self, "_base_update_interval", self.update_interval)
+                if self.update_interval != base_interval:
+                    _LOGGER.debug("Smart update interval reverting to base %s (no future collections found)", base_interval)
+                    self.update_interval = base_interval
 
         # Create calendar events if enabled — schedule as a background task so
         # coordinator refreshes are not blocked and cancellation is manageable.
@@ -198,12 +261,12 @@ class BinCollectionDataUpdateCoordinator(DataUpdateCoordinator):
             else:
                 _LOGGER.info("Scheduling background calendar event creation (delay %s seconds)...", EVENT_CREATION_DELAY)
                 # Schedule the background runner; store the Task so it can be cancelled later
+                coro = self._run_create_events_task(data)
                 try:
-                    self._events_task = self.hass.async_create_task(self._run_create_events_task(data))
-                except Exception:
+                    self._events_task = self.hass.async_create_task(coro)
+                except (AttributeError, RuntimeError):
                     # Fallback in environments where async_create_task returns None or is not present
-                    task = asyncio.create_task(self._run_create_events_task(data))
-                    self._events_task = task
+                    self._events_task = asyncio.create_task(coro)
 
         return data if data else {}
 
@@ -211,9 +274,8 @@ class BinCollectionDataUpdateCoordinator(DataUpdateCoordinator):
         """
         Parses the raw HTML content to extract and format bin collection dates.
 
-        Read dates from complete collection columns under recognised bin headings.
-        Dates are validated, converted from DD/MM/YYYY to ISO 8601 (YYYY-MM-DD), and 
-        stored. Ensures all known bin types are present in the final result.
+        Only read dates from complete columns under recognised bin headings.
+        Validate each entry and return ISO dates or the default for every bin type.
 
         Args:
             html: The raw HTML content string retrieved from the source URL.
@@ -230,14 +292,45 @@ class BinCollectionDataUpdateCoordinator(DataUpdateCoordinator):
         parser.close()
         for bin_type_title, raw_dates in parser.sections.items():
             dates_list: List[str] = []
-            for date_text in raw_dates:
+
+            for raw_date in raw_dates:
+                date_text = re.sub(r'\s+', ' ', raw_date).strip()
                 try:
-                    date_obj = datetime.strptime(date_text, "%d/%m/%Y")
+                    now = datetime.now()
+                    parsed_date = None
+
+                    # 1. Try explicit ISO format (YYYY-MM-DD) to prevent dateutil dayfirst=True bug
+                    iso_match = re.search(r'\b(\d{4})-(\d{1,2})-(\d{1,2})\b', date_text)
+                    if iso_match:
+                        parsed_date = datetime(int(iso_match.group(1)), int(iso_match.group(2)), int(iso_match.group(3)))
+
+                    # 2. Try explicit UK format (DD/MM/YYYY or DD-MM-YYYY)
+                    if not parsed_date:
+                        uk_match = re.search(r'\b(\d{1,2})[/-](\d{1,2})[/-](\d{4})\b', date_text)
+                        if uk_match:
+                            parsed_date = datetime(int(uk_match.group(3)), int(uk_match.group(2)), int(uk_match.group(1)))
+
+                    # 3. Try explicit short UK format (DD/MM or DD-MM)
+                    if not parsed_date:
+                        uk_short_match = re.search(r'\b(\d{1,2})[/-](\d{1,2})\b', date_text)
+                        if uk_short_match:
+                            parsed_date = datetime(now.year, int(uk_short_match.group(2)), int(uk_short_match.group(1)))
+
+                    # 4. Fallback to dateutil for word-based dates (e.g., "4th November")
+                    if not parsed_date:
+                        parsed_date = parse(date_text, fuzzy=True, default=now, dayfirst=True)
+
+                    # Handle year wrapping logic if the year was omitted and defaulted to the current year
+                    if parsed_date.year == now.year:
+                        if parsed_date.month == 1 and now.month == 12:
+                            parsed_date = parsed_date.replace(year=now.year + 1)
+                        elif parsed_date.month == 12 and now.month == 1:
+                            parsed_date = parsed_date.replace(year=now.year - 1)
 
                     # Format to ISO 8601 (YYYY-MM-DD)
-                    formatted_date = date_obj.strftime("%Y-%m-%d")
+                    formatted_date = parsed_date.strftime("%Y-%m-%d")
                     dates_list.append(formatted_date)
-                except ValueError:
+                except (ValueError, ParserError):
                     _LOGGER.warning("Skipping invalid date format: %s", date_text)
 
             # Store the results
@@ -295,14 +388,11 @@ class BinCollectionDataUpdateCoordinator(DataUpdateCoordinator):
         except asyncio.CancelledError:
             _LOGGER.debug("Background calendar event creation task was cancelled")
             raise
-        except Exception as ex:
+        except (HomeAssistantError, ServiceNotFound, ValueError, TypeError, OSError) as ex:
             _LOGGER.error("Background calendar event creation failed: %s", ex)
         finally:
             # Clear the stored task handle so callers can see it finished
-            try:
-                self._events_task = None
-            except Exception:
-                pass
+            self._events_task = None
 
     async def _create_calendar_events(self, data: Dict[str, List[str]]) -> None:
         """
@@ -337,7 +427,7 @@ class BinCollectionDataUpdateCoordinator(DataUpdateCoordinator):
                 # Check via async storage API to avoid accessing internal attributes
                 try:
                     already = self.storage.is_event_stored(date, bin_type)
-                except Exception as ex:
+                except (KeyError, TypeError, OSError) as ex:
                     _LOGGER.debug("Error checking stored event existence: %s", ex)
                     already = False
 
@@ -363,7 +453,7 @@ class BinCollectionDataUpdateCoordinator(DataUpdateCoordinator):
 
                     # Timeout till creating next event
                     await asyncio.sleep(EVENT_CREATION_TIMEOUT)
-                except Exception as ex:
+                except (HomeAssistantError, ServiceNotFound, ValueError, OSError) as ex:
                     _LOGGER.error("Failed to create calendar event for %s: %s", date, ex)
 
     async def async_stop(self) -> None:
@@ -381,23 +471,17 @@ class BinCollectionDataUpdateCoordinator(DataUpdateCoordinator):
         """
         
         if getattr(self, "_events_task", None):
-            try:
-                self._events_task.cancel()
-            except Exception:
-                pass
+            self._events_task.cancel()
 
             try:
                 await self._events_task
             except asyncio.CancelledError:
                 _LOGGER.debug("Background events task cancelled during async_stop")
-            except Exception as ex:
+            except (HomeAssistantError, ServiceNotFound, ValueError, TypeError, OSError) as ex:
                 _LOGGER.debug("Error awaiting background events task during async_stop: %s", ex)
 
             # Ensure it's cleared
-            try:
-                self._events_task = None
-            except Exception:
-                pass
+            self._events_task = None
 
         # Call base class stop if available
         parent_stop = getattr(super(), "async_stop", None)
