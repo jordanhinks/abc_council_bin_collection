@@ -33,7 +33,7 @@ async def test_coordinator_init_kwargs(mock_hass):
         assert coord.config_entry == entry
 
 @pytest.mark.asyncio
-async def test_coordinator_parse_unknown_bin_class(mock_hass):
+async def test_coordinator_parse_unknown_bin_class(mock_hass, caplog):
     """Test parser handles and logs unknown bin HTML classes."""
     with patch("custom_components.abc_council_bin_collection.coordinator.BinCollectionStorage", return_value=MagicMock()):
         coord = BinCollectionDataUpdateCoordinator(
@@ -42,18 +42,15 @@ async def test_coordinator_parse_unknown_bin_class(mock_hass):
             config_entry=MagicMock()
         )
         
-        # We can't use real HTML because the regex strictly filters (bg-black|bg-green|bg-brown).
-        # We can't patch finditer directly because it's a read-only C extension attribute.
-        # Instead, we replace the entire regex object on the instance.
-        mock_regex = MagicMock()
-        mock_match = MagicMock()
-        mock_match.group.side_effect = lambda idx: "bg-unknown" if idx == 1 else "fake_block"
-        mock_regex.finditer.return_value = [mock_match]
-        
-        coord.BIN_COLLECTION_BLOCK_PATTERN = mock_regex
-        
-        result = coord._parse_html('dummy_html')
-        
+        html = """
+        <div class="heading bg-unknown">Unknown</div><hr></div>
+        <div class="col-sm-12 col-md-9">
+            <h4><i class="fa fa-calendar"></i> 10/04/2025 </h4>
+        </div><div class="col-sm-12 col-md-3">
+        """
+        result = coord._parse_html(html)
+        assert "Unrecognised bin collection heading" in caplog.text
+
         # Should populate default bins with "No collection scheduled" and ignore the unknown one
         assert "Domestic Collections" in result
         assert result["Domestic Collections"] == ["No collection scheduled"]
@@ -134,7 +131,6 @@ async def test_coordinator_date_year_wrapping(mock_hass):
         )
         
         # We simulate the current date being Dec 31, and we parse "1 Jan"
-        # The block pattern needs class="heading bg-black" and then the date pattern needs <h4><i class="fa fa-calendar"></i> ... </h4>
         html = '<div class="heading bg-black">Fake</div><hr></div><div class="col-sm-12 col-md-9"><h4><i class="fa fa-calendar"></i>1 Jan</h4></div><div class="col-sm-12 col-md-3">'
         
         with patch("custom_components.abc_council_bin_collection.coordinator.datetime") as mock_datetime:

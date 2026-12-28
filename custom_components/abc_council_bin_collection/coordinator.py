@@ -15,6 +15,7 @@ from dateutil.parser import parse, ParserError
 from .const import DOMAIN, EVENT_CREATION_DELAY, EVENT_CREATION_TIMEOUT
 from .storage import BinCollectionStorage
 from datetime import datetime, timedelta
+from html.parser import HTMLParser
 from typing import Any, Dict, List
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -33,26 +34,79 @@ BIN_TYPES: Dict[str, str] = {
     "bg-brown": "Garden/Food Collections",
 }
 
+
+class _BinDateParser(HTMLParser):
+    """Keep each heading's dates inside its own column, independent of the next divider."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.sections: dict[str, list[str]] = {}
+        self._title: str | None = None
+        self._column_depth = 0
+        self._dates: list[str] = []
+        self._entry: list[str] | None = None
+        self._calendar = False
+
+    def _discard_incomplete_section(self) -> None:
+        if self._title:
+            _LOGGER.warning("Missing or incomplete date column for %s", self._title)
+        self._title = None
+        self._column_depth = 0
+        self._entry = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag not in ("div", "h4", "i"):
+            return
+        classes = set((dict(attrs).get("class") or "").split())
+        if tag == "div":
+            if "heading" in classes:
+                self._discard_incomplete_section()
+                colours = BIN_TYPES.keys() & classes
+                if len(colours) == 1:
+                    self._title = BIN_TYPES[colours.pop()]
+                elif any(name.startswith("bg-") for name in classes):
+                    _LOGGER.warning("Unrecognised bin collection heading")
+            elif {"col-sm-12", "col-md-3"} <= classes:
+                self._discard_incomplete_section()
+            elif self._title and {"col-sm-12", "col-md-9"} <= classes:
+                if self._column_depth:
+                    self._discard_incomplete_section()
+                    return
+                self._column_depth = 1
+                self._dates = []
+            elif self._column_depth:
+                self._column_depth += 1
+        elif tag == "h4" and self._column_depth:
+            self._entry = []
+            self._calendar = False
+        elif tag == "i" and self._entry is not None and {"fa", "fa-calendar"} <= classes:
+            self._calendar = True
+
+    def handle_data(self, data: str) -> None:
+        if self._entry is not None and self._calendar:
+            self._entry.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "h4" and self._entry is not None:
+            if self._calendar:
+                self._dates.append("".join(self._entry))
+            self._entry = None
+        elif tag == "div" and self._column_depth:
+            self._column_depth -= 1
+            # Only publish a column once its own closing tag has been seen.
+            if not self._column_depth and self._title:
+                self.sections[self._title] = self._dates
+                self._title = None
+                self._entry = None
+
+    def close(self) -> None:
+        super().close()
+        self._discard_incomplete_section()
+        if not self.sections:
+            _LOGGER.warning("No recognised bin collection sections found")
+
+
 class BinCollectionDataUpdateCoordinator(DataUpdateCoordinator):
-    
-    BIN_COLLECTION_BLOCK_PATTERN = re.compile(
-        # Match the start of the heading div and capture the class name
-        r'<div class="heading (bg-black|bg-green|bg-brown)">.*?</div>\s*<hr>\s*</div>\s*'
-        # Match the div that contains the date entries
-        r'<div class="col-sm-12 col-md-9">\s*'
-        # Capture the entire HTML block containing the date <h4> tags (Group 2)
-        r'(.*?)'
-        # Non-greedy match for everything up to the next image/divider block
-        r'</div>\s*<div class="col-sm-12 col-md-3">',
-        re.DOTALL
-    )
-    
-    # Pre-compile the simpler pattern for finding dates within the captured block (Group 2).
-    # Group 1: The extracted date string (may contain HTML/spaces)
-    DATE_EXTRACT_PATTERN = re.compile(
-        r'<h4><i class="fa fa-calendar".*?></i>(.*?)</h4>',
-        re.DOTALL
-    )
 
     def __init__(
         self,
@@ -220,10 +274,8 @@ class BinCollectionDataUpdateCoordinator(DataUpdateCoordinator):
         """
         Parses the raw HTML content to extract and format bin collection dates.
 
-        The process uses two regular expressions: the first extracts HTML blocks for 
-        each bin type, and the second extracts the date strings within those blocks. 
-        Dates are validated, converted from DD/MM/YYYY to ISO 8601 (YYYY-MM-DD), and 
-        stored. Ensures all known bin types are present in the final result.
+        Only read dates from complete columns under recognised bin headings.
+        Validate each entry and return ISO dates or the default for every bin type.
 
         Args:
             html: The raw HTML content string retrieved from the source URL.
@@ -235,22 +287,14 @@ class BinCollectionDataUpdateCoordinator(DataUpdateCoordinator):
 
         result: Dict[str, List[str]] = {}
         
-        for match in self.BIN_COLLECTION_BLOCK_PATTERN.finditer(html):
-            class_name = match.group(1) 
-            bin_type_title = BIN_TYPES.get(class_name)
-            
-            collection_block_html = match.group(2)
-            
-            if not bin_type_title:
-                _LOGGER.warning("Unknown bin type class found: %s", class_name)
-                continue
-            
+        parser = _BinDateParser()
+        parser.feed(html)
+        parser.close()
+        for bin_type_title, raw_dates in parser.sections.items():
             dates_list: List[str] = []
-            
-            for date_match in self.DATE_EXTRACT_PATTERN.finditer(collection_block_html):
-                # Clean up any extra whitespace or newlines in the extracted string
-                date_text = re.sub(r'\s+', ' ', date_match.group(1)).strip()
-                
+
+            for raw_date in raw_dates:
+                date_text = re.sub(r'\s+', ' ', raw_date).strip()
                 try:
                     now = datetime.now()
                     parsed_date = None
