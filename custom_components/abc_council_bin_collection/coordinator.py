@@ -401,7 +401,10 @@ class BinCollectionDataUpdateCoordinator(DataUpdateCoordinator):
                 }
 
                 try:
-                    await self.hass.services.async_call("calendar", "create_event", event_data)
+                    # Only mark the event as stored once the calendar handler succeeds.
+                    await self.hass.services.async_call(
+                        "calendar", "create_event", event_data, blocking=True
+                    )
                     _LOGGER.info("Created event '%s' for %s", summary_name, date)
 
                     # Store the event to prevent duplicate creation.
